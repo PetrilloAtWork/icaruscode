@@ -15,8 +15,12 @@
 #include "icaruscode/PMT/Trigger/Algorithms/BeamGateMaker.h"
 #include "icaruscode/PMT/Trigger/Algorithms/TriggerTypes.h" // ADCCounts_t
 #include "icaruscode/PMT/Trigger/Algorithms/details/TriggerInfo_t.h"
+#include "icaruscode/PMT/Trigger/Algorithms/LVDSbitMaps.h"
 #include "icaruscode/PMT/Trigger/Utilities/TriggerDataUtils.h" // FillTriggerGates()
+#include "icaruscode/Decode/ChannelMapping/IICARUSChannelMap.h"
+#include "icaruscode/Decode/ChannelMapping/IICARUSChannelMapProvider.h"
 #include "icaruscode/Utilities/DetectorClocksHelpers.h" // makeDetTimings()...
+#include "icaruscode/Utilities/CacheCounter.h" // util::CacheGuard
 #include "icarusalg/Utilities/CommonChoiceSelectors.h" // util::TimeScale...
 #include "icarusalg/Utilities/PlotSandbox.h"
 #include "icarusalg/Utilities/ROOTutils.h" // util::ROOT
@@ -74,7 +78,7 @@
 
 // C/C++ standard libraries
 #include <ostream>
-#include <algorithm> // std::fill(), std::any_of()
+#include <algorithm> // std::fill(), std::any_of(), std::find()
 #include <map>
 #include <vector>
 #include <iterator> // std::make_move_iterator()
@@ -148,6 +152,11 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *     `"60"`, supposedly 60 ADC counts, and with `TriggerGatesTag` set to
  *     `"TrigSlidingWindows"`, the data product tag would be
  *     `TrigSlidingWindows:60`).
+ * * `LVDSgatesTag` (string, default: empty): if non-empty, input tags will be
+ *     created in the same way as for `TriggerGatesTag`, and the resulting
+ *     data products will be used to fill the
+ *     `sbn::ExtraTriggerInfo::CryostatInfo::LVDSstatus` information
+ *     (see @ref TriggerSimulationOnGates_Output "Output data products").
  * * `KeepThresholdName` (flag, optional): by default, output data products have
  *     each an instance name according to their threshold (from the `Threshold`
  *     parameter), unless there is only one threshold specified. If this
@@ -201,6 +210,12 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  * * `TriggerTimestampFrom` (input tag, default: none): if set, the trigger
  *     timestamp will be read from the `sbn::ExtraTriggerInfo` with the
  *     specified tag instead than the event time.
+ * * `LVDSstatusDelay` (nanoseconds, default: `0`): when extraction of LVDS bits
+ *     for `LVDSstatus` is requested (see
+ *     @ref TriggerSimulationOnGates_Output "Output data products" section),
+ *     save in the bits the state of the gates from `LVDSgatesTag` at the time
+ *     the trigger conditions are met plus the delay specified in this
+ *     parameter.
  * * `RetriggeringBit` (positive integer, default: `17`): the bit to set for all
  *     the triggers found after the first one within each gate. The value `0`
  *     represents the least significant bit; the default value is `17`, bit mask
@@ -218,6 +233,17 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  * `simulate_sliding_window_trigger_icarus.fcl`.
  * 
  * 
+ * Dependencies
+ * =============
+ * 
+ * The following services are required:
+ *  * `geo::Geometry`, passed to the algorithm to rebuild the windows.
+ *  * `detinfo::DetectorClocksService` for timing translations.
+ *  * `icarusDB::IICARUSChannelMap` if output of LVDS status is requested.
+ *  * `art::TFileService` in principle for plots, but currently there is none
+ *     (the service is required nonetheless).
+ * 
+ * 
  * Input data products
  * ====================
  * 
@@ -229,6 +255,9 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *     times in nanoseconds and in
  *     @ref DetectorClocksSimulationTime "simulation time reference".
  *     The parameter `BeamGateReference` can change that interpretation.
+ * * `LVDSgatesTag` + `Thresholds`: LVDS input gate collections (if LVDS status
+ *     output is requested: see
+ *     @ref TriggerSimulationOnGates_Output "Output data products" section).
  * 
  * 
  * Output data products
@@ -293,6 +322,15 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *         * `triggerCount`: number of triggers found in the gate. This is the
  *           actual number of triggers found, and there is no attempt to
  *           emulate the equivalent count in the hardware.
+ *         * `LVDSstatus` (if `LVDSgatesTag` is set): state of each channel pair
+ *           at trigger time. A data product tag derived from `LVDSgatesTag`
+ *           configuration parameter is used to read the state of all PMT pairs.
+ *           The state of each pair is evaluated at the tick of the emulated
+ *           trigger time (without the `TriggerDelay`) plus a specific freezing
+ *           delay (from `LVDSstatusDelay` configuration parameter).
+ *           This state is assigned to a "logic LVDS" bit according to the LVDS
+ *           bit mapping read from `IICARUSChannelMap` service
+ *           (see `icarus::trigger::LVDSbitMaps`).
  *   
  *     If the first gate did not emit a trigger, the object will be left
  *     default-constructed, noticeably with an invalid trigger timestamp
@@ -465,6 +503,14 @@ class icarus::trigger::TriggerSimulationOnGates
       Comment("tags of the thresholds to consider")
       };
 
+    fhicl::Atom<std::string> LVDSgatesTag {
+      Name("LVDSgatesTag"),
+      Comment(
+        "data product to read LVDS state from (same rules as `TriggerGatesTag`)"
+        ),
+      "" // default
+      };
+
     fhicl::OptionalAtom<bool> KeepThresholdName {
       Name("KeepThresholdName"),
       Comment
@@ -531,6 +577,12 @@ class icarus::trigger::TriggerSimulationOnGates
       0_ns // default
       };
     
+    fhicl::Atom<nanoseconds> LVDSstatusDelay {
+      Name("LVDSstatusDelay"),
+      Comment("delay to freeze LVDS state bits, added to the trigger times"),
+      0_ns // default
+      };
+    
     fhicl::Atom<unsigned int> RetriggeringBit {
       Name("RetriggeringBit"),
       Comment(
@@ -582,6 +634,9 @@ class icarus::trigger::TriggerSimulationOnGates
   /// Initializes the plots.
   virtual void beginJob() override;
   
+  /// Updates time-dependent caches.
+  virtual void beginRun(art::Run&) override;
+    
   /// Runs the simulation and saves the results into the _art_ event.
   virtual void produce(art::Event& event) override;
   
@@ -592,6 +647,16 @@ class icarus::trigger::TriggerSimulationOnGates
   
   
     private:
+  
+  // for convenience:
+  using OpticalTriggerGateData_t = icarus::trigger::OpticalTriggerGateData_t;
+  using optical_tick = detinfo::timescales::optical_tick;
+  
+  /// Information about the input for a single threshold.
+  struct InputInfo_t {
+    art::InputTag triggerGatesTag; ///< Gates for trigger response evaluation.
+    art::InputTag LVDSgatesTag; ///< Original gates for LVDS state saving.
+  };
   
   using TriggerInfo_t = details::TriggerInfo_t; ///< Type alias.
   
@@ -620,6 +685,13 @@ class icarus::trigger::TriggerSimulationOnGates
   using BeamGates_t = std::vector<sim::BeamGateInfo>;
   
   
+  /// Type for all PMT pair bits, per cryostat and per PMT wall.
+  using LVDSbitArrays_t = std::array<
+    std::array<std::uint64_t, sbn::ExtraTriggerInfo::MaxWalls>,
+    sbn::ExtraTriggerInfo::MaxCryostats
+    >;
+  
+  
   /// Utility to carry beam bits along with the beam gates.
   struct ApplyBeamGateClassWithBits: icarus::trigger::ApplyBeamGateClass {
     sbn::triggerSourceMask source; ///< Where trigger will look to come from.
@@ -630,8 +702,8 @@ class icarus::trigger::TriggerSimulationOnGates
   
   // --- BEGIN Configuration variables -----------------------------------------
   
-  /// Name of ADC thresholds to read, and the input tag connected to their data.
-  std::map<std::string, art::InputTag> fADCthresholds;
+  /// Name of ADC thresholds to read, and the input connected to their data.
+  std::map<std::string, InputInfo_t> fInputInfo;
   
   /// Configured sliding window requirement pattern.
   WindowPattern const fPattern;
@@ -657,6 +729,8 @@ class icarus::trigger::TriggerSimulationOnGates
   
   nanoseconds const fTriggerDelay; ///< Time to be added to the trigger time.
   
+  nanoseconds const fLVDSstatusDelay; ///< Delay to freeze LVDS state bits.
+  
   /// Bit mask set for triggers after the first one in a gate.
   TriggerBits_t const fRetriggeringMask;
   
@@ -669,6 +743,8 @@ class icarus::trigger::TriggerSimulationOnGates
   /// Message facility stream category for output.
   std::string const fLogCategory;
   
+  bool const fSaveLVDSbits; ///< Whether we need to save LVDS state.
+  
   // --- END Configuration variables -------------------------------------------
   
   
@@ -677,12 +753,18 @@ class icarus::trigger::TriggerSimulationOnGates
   /// ROOT directory where all the plots are written.
   art::TFileDirectory fOutputDir;
 
+  /// PMT channel mapping service provider.
+  icarusDB::IICARUSChannelMapProvider const* fChannelMap = nullptr;
+  
+  ///< Tracks the cache of `IICARUSChannelMapProvider`.
+  util::CacheGuard fChannelMapCacheGuard;
+  
   // --- END Service variables -------------------------------------------------
 
   
   // --- BEGIN Internal variables ----------------------------------------------
   
-  /// Output data product instance names (same order as `fADCthresholds`).
+  /// Output data product instance names (same order as `fInputInfo`).
   std::vector<std::string> fOutputInstances;
   
   /// Mapping of each sliding window with location and topological information.
@@ -691,6 +773,9 @@ class icarus::trigger::TriggerSimulationOnGates
   
   /// Pattern algorithm.
   std::optional<icarus::trigger::SlidingWindowPatternAlg> fPatternAlg;
+  
+  /// Cached LVDS bit mappings (`optional` because needs reinitialization).
+  std::optional<icarus::trigger::LVDSbitMaps> fLVDSmaps;
   
   /// All plots in one practical sandbox.
   PlotSandbox_t fPlots;
@@ -811,7 +896,8 @@ class icarus::trigger::TriggerSimulationOnGates
     detinfo::DetectorTimings const& detTimings,
     sim::BeamGateInfo const& beamGate,
     EventAux_t const& eventInfo,
-    unsigned int triggerNumber, std::vector<WindowTriggerInfo_t> const& info
+    unsigned int triggerNumber, std::vector<WindowTriggerInfo_t> const& info,
+    std::vector<OpticalTriggerGateData_t> const* PMTpairGates
     ) const;
   
   /// Converts trigger bits from `beamInfo` into a `sbn::triggerSourceMask`.
@@ -824,6 +910,22 @@ class icarus::trigger::TriggerSimulationOnGates
   /// Converts a cryostat ID into a bitmask pointing to that cryostat.
   static sbn::bits::triggerLocationMask cryoIDtoTriggerLocation
     (geo::CryostatID const& cid);
+  
+  /// Builds the PMT pair words from the status of the `gates` at `triggerTick`.
+  LVDSbitArrays_t extractLVDSstatus(
+    optical_tick triggerTick,
+    std::vector<OpticalTriggerGateData_t> const& PMTgates
+    ) const;
+  
+  /// Returns whether the `gate` channel list completely matches `channels`.
+  static bool matchChannelList(
+    OpticalTriggerGateData_t const& gate,
+    std::vector<raw::Channel_t> const& channels
+    );
+  
+  /// Returns a map from channel number to pointer to the gate covering it.
+  static std::vector<OpticalTriggerGateData_t const*> makeGateMap
+    (std::vector<OpticalTriggerGateData_t> const& gates);
   
   
   /// Prints the summary of fired triggers on screen.
@@ -960,13 +1062,16 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fTriggerOnTransition  (config().TriggerOnTransition())
   , fDeadTime             (config().DeadTime())
   , fTriggerDelay         (config().TriggerDelay())
+  , fLVDSstatusDelay      (config().LVDSstatusDelay())
   , fRetriggeringMask     (bitMask<TriggerBits_t>(config().RetriggeringBit()))
   , fCryostatZeroMask     (bitMask<TriggerBits_t>(config().CryostatFirstBit()))
   , fTriggerTimeResolution(config().TriggerTimeResolution())
   , fEventTimeBinning     (config().EventTimeBinning())
   , fLogCategory          (config().LogCategory())
+  , fSaveLVDSbits         (fExtraInfo && !config().LVDSgatesTag().empty())
   // services
   , fOutputDir (*art::ServiceHandle<art::TFileService>())
+  , fChannelMapCacheGuard{ "PMT" } // track the PMT cache only
   // internal and cached
   , fWindowMapMan
     { *lar::providerFrom<geo::Geometry>(),
@@ -996,11 +1101,17 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   // more complex parameter parsing
   //
   art::InputTag const& discrModuleTag = config().TriggerGatesTag();
-  for (std::string const& threshold: config().Thresholds())
-    fADCthresholds[threshold] = makeTag(discrModuleTag, threshold);
+  art::InputTag const& LVDSmoduleTag = config().LVDSgatesTag();
+  for (std::string const& threshold: config().Thresholds()) {
+    InputInfo_t inputInfo;
+    inputInfo.triggerGatesTag = makeTag(discrModuleTag, threshold);
+    if (!LVDSmoduleTag.empty())
+      inputInfo.LVDSgatesTag = makeTag(LVDSmoduleTag, threshold);
+    fInputInfo[threshold] = std::move(inputInfo);
+  } // for
   
   // initialization of a vector of atomic is not as trivial as it sounds...
-  fTriggerCount = std::vector<std::atomic<unsigned int>>(fADCthresholds.size());
+  fTriggerCount = std::vector<std::atomic<unsigned int>>(fInputInfo.size());
   std::fill(fTriggerCount.begin(), fTriggerCount.end(), 0U);
   
   if ((fTriggerTimeResolution <= 0_ns) && (fDeadTime <= 0_ns)) {
@@ -1011,12 +1122,15 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   //
   // input data declaration
   //
-  using icarus::trigger::OpticalTriggerGateData_t; // for convenience
 
   // trigger primitives
-  for (art::InputTag const& inputDataTag: util::const_values(fADCthresholds)) {
-    icarus::trigger::TriggerGateReader<>{ inputDataTag }
+  for (InputInfo_t const& inputInfo: util::const_values(fInputInfo)) {
+    icarus::trigger::TriggerGateReader<>{ inputInfo.triggerGatesTag }
       .declareConsumes(consumesCollector());
+    if (fSaveLVDSbits) {
+      icarus::trigger::TriggerGateReader<>{ inputInfo.LVDSgatesTag }
+        .declareConsumes(consumesCollector());
+    }
   } // for
   
   consumes<std::vector<sim::BeamGateInfo>>(fBeamGateTag);
@@ -1038,20 +1152,43 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
       << ")";
   }
   
-  for (auto const& inputDataTag: util::const_values(fADCthresholds)) {
+  for (InputInfo_t const& inputInfo: util::const_values(fInputInfo)) {
     std::string const outputInstance
-      = keepThresholdName? inputDataTag.instance(): "";
+      = keepThresholdName? inputInfo.triggerGatesTag.instance(): "";
     produces<std::vector<raw::Trigger>>(outputInstance);
     if (fExtraInfo) produces<sbn::ExtraTriggerInfo>(outputInstance);
     fOutputInstances.push_back(outputInstance);
   }
   
+  //
+  // service access
+  //
+  if (fSaveLVDSbits) {
+    try {
+      fChannelMap
+        = art::ServiceHandle<icarusDB::IICARUSChannelMap>()->provider();
+    }
+    catch (art::Exception const& e) { // print a more verbose error message
+      if (e.categoryCode() == art::errors::ServiceNotFound) {
+        mf::LogError(fLogCategory)
+          << "PMT channel mapping service is required to save LVDS states.";
+      }
+      throw;
+    }
+    fChannelMapCacheGuard.setCache(*fChannelMap);
+  }
+  assert(!fSaveLVDSbits || fChannelMap);
+  
+  //
+  // configuration dump
+  //
   {
     mf::LogInfo log(fLogCategory);
-    log << "\nConfigured " << fADCthresholds.size() << " thresholds (ADC):";
-    for (auto const& [ thresholdTag, dataTag ]: fADCthresholds)
-      log << "\n * " << thresholdTag << " (from '" << dataTag.encode() << "')";
-    
+    log << "\nConfigured " << fInputInfo.size() << " thresholds (ADC):";
+    for (auto const& [ thresholdTag, inputInfo ]: fInputInfo) {
+      log << "\n * " << thresholdTag << " (from '"
+        << inputInfo.triggerGatesTag.encode() << "')";
+    }
     log << "\nOther parameters:"
       << "\n * trigger time resolution: " << fTriggerTimeResolution
       << "\n * trigger response delay: " << fTriggerDelay
@@ -1101,6 +1238,13 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
           << fTriggerTimestampFrom.encode() << "'";
       }
     }
+    if (fSaveLVDSbits) {
+      assert(fExtraInfo);
+      log << "\n   * will save frozen LVDS states from '"
+        << LVDSmoduleTag.encode() << "'";
+      if (fLVDSstatusDelay != 0_ns)
+        log << " after a delay of " << fLVDSstatusDelay;
+    }
     
   } // local block
   
@@ -1114,6 +1258,24 @@ void icarus::trigger::TriggerSimulationOnGates::beginJob() {
   initializePlots();
   
 } // icarus::trigger::TriggerSimulationOnGates::beginJob()
+
+
+//------------------------------------------------------------------------------
+void icarus::trigger::TriggerSimulationOnGates::beginRun(art::Run&) {
+  
+  // refresh the LVDS bit map
+  if (fChannelMap && fChannelMapCacheGuard.update()) {
+    // old versions of the database do not have all needed information;
+    // we won't provide LVDS bits for those
+    fLVDSmaps.emplace(*fChannelMap); // on failure, !fLVDSmaps.has_value()
+    if (!fLVDSmaps->hasMap(icarus::trigger::LVDSbitMaps::Map::PMTpairs)) {
+      mf::LogWarning(fLogCategory)
+        << "PMT pair mapping could not be extracted."
+        << " LVDS bits will not be simulated.";
+    }
+  }
+  
+} // icarus::trigger::TriggerSimulationOnGates::beginRun()
 
 
 //------------------------------------------------------------------------------
@@ -1155,7 +1317,7 @@ void icarus::trigger::TriggerSimulationOnGates::produce(art::Event& event)
     = fTotalGates.fetch_add(beamGates.size());
   
   for (auto const& [ iThr, thrTag ]
-    : util::enumerate(util::get_elements<0U>(fADCthresholds))
+    : util::enumerate(util::get_elements<0U>(fInputInfo))
   ) {
     
     std::vector<std::vector<WindowTriggerInfo_t>> const triggers
@@ -1201,8 +1363,8 @@ void icarus::trigger::TriggerSimulationOnGates::initializePlots() {
   //
   
   std::vector<std::string> thresholdLabels;
-  thresholdLabels.reserve(size(fADCthresholds));
-  for (std::string thr: util::get_elements<0U>(fADCthresholds))
+  thresholdLabels.reserve(size(fInputInfo));
+  for (std::string thr: util::get_elements<0U>(fInputInfo))
     thresholdLabels.push_back(std::move(thr));
   
   auto const beamGate = makeMyBeamGate();
@@ -1309,7 +1471,7 @@ void icarus::trigger::TriggerSimulationOnGates::initializePlots() {
   // per-threshold plots; should this initialization be set into its own method?
   // 
   for (auto const& [ thr, info ]
-    : util::zip(util::get_elements<0U>(fADCthresholds), fThresholdPlots))
+    : util::zip(util::get_elements<0U>(fInputInfo), fThresholdPlots))
   {
     PlotSandbox_t& plots
       = fPlots.addSubSandbox("Thr" + thr, "Threshold: " + thr);
@@ -1324,7 +1486,7 @@ void icarus::trigger::TriggerSimulationOnGates::initializePlots() {
   } // for thresholds
   
   fThresholdPlots.resize(
-    size(fADCthresholds),
+    size(fInputInfo),
     {
       BinnedContent_t{ fEventTimeBinning },         // eventTimes
       BinnedContent_t{ HWtrigBinning.binWidth() },  // HWtrigTimeVsBeam
@@ -1344,7 +1506,7 @@ void icarus::trigger::TriggerSimulationOnGates::finalizePlots() {
 #if 0
   
   for (auto const& [ thr, info ]
-    : util::zip(util::get_elements<0U>(fADCthresholds), fThresholdPlots))
+    : util::zip(util::get_elements<0U>(fInputInfo), fThresholdPlots))
   {
     PlotSandbox_t& plots = fPlots.demandSandbox("Thr" + thr);
     makeThresholdPlots(thr, plots, info);
@@ -1461,9 +1623,15 @@ auto icarus::trigger::TriggerSimulationOnGates::produceForThreshold(
   //
   // get the input
   //
-  art::InputTag const& dataTag = fADCthresholds.at(thrTag);
+  art::InputTag const& dataTag = fInputInfo.at(thrTag).triggerGatesTag;
   auto const& gates = icarus::trigger::ReadTriggerGates(event, dataTag);
   
+  // attempt to read LVDSgatesTag only if needed
+  auto const* PMTpairGates = fSaveLVDSbits
+    ? &(event.getProduct<std::vector<OpticalTriggerGateData_t>>
+      (fInputInfo.at(thrTag).LVDSgatesTag))
+    : nullptr
+    ;
   
   // extract or verify the topology of the trigger windows
   if (fWindowMapMan(gates))
@@ -1556,8 +1724,10 @@ auto icarus::trigger::TriggerSimulationOnGates::produceForThreshold(
     //
     // create and store the data product
     //
-    auto [ gateTriggers, extraInfo ] = triggerInfoToTriggerData
-      (detTimings, beamGateInBGTime, eventInfo, triggerNumber++, triggerInfos);
+    auto [ gateTriggers, extraInfo ] = triggerInfoToTriggerData(
+      detTimings, beamGateInBGTime, eventInfo, triggerNumber++,
+      triggerInfos, PMTpairGates
+      );
     
     append(*triggers, std::move(gateTriggers));
     
@@ -1675,7 +1845,7 @@ void icarus::trigger::TriggerSimulationOnGates::printSummary() const {
     << " thresholds (ADC) with pattern: " << fPattern.description()
     ;
   for (auto const& [ count, thr ]
-    : util::zip(fTriggerCount, util::get_elements<0U>(fADCthresholds)))
+    : util::zip(fTriggerCount, util::get_elements<0U>(fInputInfo)))
   {
     log << "\n  threshold " << thr
       << ": " << count;
@@ -1792,7 +1962,8 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
   detinfo::DetectorTimings const& detTimings,
   sim::BeamGateInfo const& beamGate,
   EventAux_t const& eventInfo,
-  unsigned int triggerNumber, std::vector<WindowTriggerInfo_t> const& info
+  unsigned int triggerNumber, std::vector<WindowTriggerInfo_t> const& info,
+  std::vector<OpticalTriggerGateData_t> const* PMTpairGates
 ) const {
   
   detinfo::timescales::electronics_time const beamTime
@@ -1873,6 +2044,21 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
               = nanoseconds{ triggerTime - beamTime }.value();
           }
           
+          if (fSaveLVDSbits) {
+            assert(PMTpairGates);
+            optical_tick const LVDSfreezeTick
+              = detTimings.toOpticalTick(triggerTime + fLVDSstatusDelay);
+            LVDSbitArrays_t const LVDSbits
+              = extractLVDSstatus(LVDSfreezeTick, *PMTpairGates);
+            for (std::size_t const cryo
+              : util::counter(sbn::ExtraTriggerInfo::MaxCryostats)
+            ) {
+              
+              extraInfo.cryostats[cryo].LVDSstatus = LVDSbits[cryo];
+              
+            } // for cryostat
+          } // if saving LVDS bits
+          
         } // if first trigger
         
         // update the counts
@@ -1951,6 +2137,125 @@ icarus::trigger::TriggerSimulationOnGates::cryoIDtoTriggerLocation
     return mask(sbn::bits::triggerLocation::NBits);
   
 } // icarus::trigger::TriggerSimulationOnGates::cryoIDtoTriggerLocation()
+
+
+//------------------------------------------------------------------------------
+auto icarus::trigger::TriggerSimulationOnGates::extractLVDSstatus(
+  optical_tick triggerTick,
+  std::vector<OpticalTriggerGateData_t> const& PMTgates
+) const -> LVDSbitArrays_t {
+  /*
+   * For each "logic" bit of each cryostat and PMT wall,
+   * we ask the mapping which channels that bit is associated to,
+   * and find the gate with those gates.
+   * The state of that gate at `triggerTick` becomes the value of the bit.
+   */
+  
+  LVDSbitArrays_t LVDSbits;
+  for (auto& cryoBits: LVDSbits) cryoBits.fill(0);
+  
+  assert(fLVDSmaps);
+  if (!fLVDSmaps->hasMap(icarus::trigger::LVDSbitMaps::Map::PMTpairs))
+    return LVDSbits;
+  
+  // map channel -> gate containing it
+  std::vector<OpticalTriggerGateData_t const*> const gateMap
+    = makeGateMap(PMTgates);
+  
+  auto const mask
+    = [](auto bitNo){ return 1ULL << static_cast<std::uint64_t>(bitNo); };
+  
+  using icarus::trigger::PMTpairBitID;
+  for (std::size_t const cryostat:
+    { sbn::ExtraTriggerInfo::EastCryostat, sbn::ExtraTriggerInfo::WestCryostat }
+  ) {
+    
+    for (std::size_t const PMTwall:
+      { sbn::ExtraTriggerInfo::EastPMTwall, sbn::ExtraTriggerInfo::WestPMTwall }
+    ) {
+      
+      std::uint64_t bits = 0;
+      
+      for (auto const bit: util::counter<PMTpairBitID::StatusBit_t>(64)) {
+        
+        PMTpairBitID const bitID{ cryostat, PMTwall, bit };
+        std::vector<raw::Channel_t> const& channels
+          = fLVDSmaps->bitSource(bitID).channels;
+        
+        if (channels.empty()) continue; // bit not mapped to anything
+        
+        // find the relevant gate
+        raw::Channel_t const matchingChannel = channels.front();
+        OpticalTriggerGateData_t const* LVDSgate = gateMap.at(matchingChannel);
+        
+        if (!LVDSgate) {
+          mf::LogWarning log{ fLogCategory };
+          log << "LVDS status " << bitID << " (" << channels.size()
+            << " channels: ";
+          for (raw::Channel_t const channel: channels) log << " " << channel;
+          log << ") is not covered by any LVDS gate.";
+          continue;
+        }
+        
+        // check the full matching
+        if (!matchChannelList(*LVDSgate, channels)) {
+          art::Exception e{ art::errors::Unknown };
+          e << "LVDS status " << bitID << " (" << channels.size() <<
+            " channels: ";
+          for (raw::Channel_t const channel: channels) e << " " << channel;
+          e << ") matched to a LVDS gate from a different list of channels (";
+          for (raw::Channel_t const channel: LVDSgate->channels())
+            e << " " << channel;
+          e << "); matching channel: " << matchingChannel << ".\n";
+          throw e;
+        } // if not matching channels
+        
+        // extract the value
+        bool const bitValue = LVDSgate->isOpen(triggerTick.value());
+        if (bitValue) bits |= mask(bit);
+        
+      } // bit
+      
+      LVDSbits[cryostat][PMTwall] = bits;
+      
+    } // PMT wall
+  } // cryostat
+  
+  return LVDSbits;
+} // icarus::trigger::TriggerSimulationOnGates::extractLVDSstatus()
+
+
+//------------------------------------------------------------------------------
+bool icarus::trigger::TriggerSimulationOnGates::matchChannelList(
+  OpticalTriggerGateData_t const& gate,
+  std::vector<raw::Channel_t> const& channels
+) {
+  
+  // brute force
+  auto const channelIsInList = [&chList=channels](raw::Channel_t ch)
+    { return std::find(chList.begin(), chList.end(), ch) != chList.end(); };
+  for (raw::Channel_t channel: gate.channels())
+    if (!channelIsInList(channel)) return false;
+  return true;
+  
+} // icarus::trigger::TriggerSimulationOnGates::matchChannelList()
+
+
+//------------------------------------------------------------------------------
+auto icarus::trigger::TriggerSimulationOnGates::makeGateMap
+  (std::vector<OpticalTriggerGateData_t> const& gates)
+  -> std::vector<OpticalTriggerGateData_t const*>
+{
+  // map channel -> gate containing it
+  std::vector<OpticalTriggerGateData_t const*> gateMap
+    (icarus::trigger::LVDSbitMaps::NChannels, nullptr);
+  for (OpticalTriggerGateData_t const& gate: gates) {
+    for (raw::Channel_t const channel: gate.channels()) {
+      gateMap.at(channel) = &gate;
+    }
+  }
+  return gateMap;
+} // icarus::trigger::TriggerSimulationOnGates::makeGateMap()
 
 
 //------------------------------------------------------------------------------
