@@ -651,6 +651,7 @@ class icarus::trigger::TriggerSimulationOnGates
   // for convenience:
   using OpticalTriggerGateData_t = icarus::trigger::OpticalTriggerGateData_t;
   using optical_tick = detinfo::timescales::optical_tick;
+  using optical_time_ticks = detinfo::timescales::optical_time_ticks;
   
   /// Information about the input for a single threshold.
   struct InputInfo_t {
@@ -764,6 +765,8 @@ class icarus::trigger::TriggerSimulationOnGates
   
   // --- BEGIN Internal variables ----------------------------------------------
   
+  optical_time_ticks const fTicksSkippedAfterTrigger;
+  
   /// Output data product instance names (same order as `fInputInfo`).
   std::vector<std::string> fOutputInstances;
   
@@ -860,6 +863,13 @@ class icarus::trigger::TriggerSimulationOnGates
     unsigned int firstTriggerNumber
     );
   
+  /// Returns all the triggers from `gates` within the `beamGate`.
+  std::vector<WindowTriggerInfo_t> findTriggers(
+    sim::BeamGateInfo const& beamGate,
+    icarus::trigger::SlidingWindowPatternAlg::TriggerGates_t const& gates,
+    detinfo::DetectorTimings const& detTimings
+    ) const;
+  
   /**
    * @brief Returns the first trigger in the specified gate.
    * @param start time start for the gate, in optical ticks
@@ -934,17 +944,20 @@ class icarus::trigger::TriggerSimulationOnGates
   
   /**
    * @brief Converts a time into electronics time scale.
+   * @param Time type of the time to be converted
    * @param time the time to be converted
    * @param detTimings detector timings helper
    * @return `time` in electronics time scale
    * 
-   * The time value is assumed to be in the reference as `fBeamGateReference`
-   * and converted into the electronics time scale.
+   * `Time` can be either a time point on a set scale, or a time without a scale
+   * (e.g. a `util::quantities::nanosecond`). In the latter case, its value is
+   * assumed to be on the time scale configured in `fBeamGateReference`.
+   * The `time` is converted from its assigned scale into the electronics time
+   * scale.
    */
-  detinfo::timescales::electronics_time toElectronicsTime(
-    util::quantities::nanosecond time,
-    detinfo::DetectorTimings const& detTimings
-    ) const;
+  template <typename Time>
+  detinfo::timescales::electronics_time toElectronicsTime
+    (Time time, detinfo::DetectorTimings const& detTimings) const;
   
   /**
    * @brief Converts a value on a time scale into beam gate time.
@@ -954,8 +967,8 @@ class icarus::trigger::TriggerSimulationOnGates
    * @return delay from the start of beam gate opening time to `time`
    */
   template <typename Time>
-  static nanoseconds toBeamGateTime
-    (Time time, detinfo::DetectorTimings const& detTimings);
+  nanoseconds toBeamGateTime
+    (Time time, detinfo::DetectorTimings const& detTimings) const;
   
   
   /// Creates and returns a 1D histogram filled with `binnedContent`.
@@ -965,6 +978,9 @@ class icarus::trigger::TriggerSimulationOnGates
     BinnedContent_t const& binnedContent
     ) const;
   
+  
+  /// Returns the amount of ticks configured to be skipped after a trigger.
+  optical_time_ticks skipTicksAfterTrigger() const;
   
   //@{
   /// Returns the time of the event in seconds from The Epoch.
@@ -1073,6 +1089,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fOutputDir (*art::ServiceHandle<art::TFileService>())
   , fChannelMapCacheGuard{ "PMT" } // track the PMT cache only
   // internal and cached
+  , fTicksSkippedAfterTrigger{ skipTicksAfterTrigger() }
   , fWindowMapMan
     { *lar::providerFrom<geo::Geometry>(),
       art::ServiceHandle<geo::WireReadout const>()->Get(),
@@ -1648,71 +1665,10 @@ auto icarus::trigger::TriggerSimulationOnGates::produceForThreshold(
   
   EventAux_t const eventInfo = extractEventInfo(event);
   
-  // after each trigger, skip
-  // at least one trigger resolution unit, and at least the dead time
-  optical_time_ticks const skipTicks
-    = (fDeadTime == std::numeric_limits<nanoseconds>::max())
-    ? std::numeric_limits<optical_time_ticks>::max()
-    : detTimings.toOpticalTicks(std::max(fDeadTime, fTriggerTimeResolution));
-  
-  auto const nextTrigger
-    = [this, &gates, &detTimings](optical_tick start, optical_tick stop)
-    { return findFirstTrigger(start, stop, gates, detTimings); };
-  
   for (sim::BeamGateInfo const& beamGate: beamGates) {
-    std::vector<WindowTriggerInfo_t> triggerInfos;
     
-    // move from configured time reference to electronics time scale:
-    auto const gateStartTime = toElectronicsTime
-      (util::quantities::nanosecond{ beamGate.Start() }, detTimings);
-
-    optical_tick start = detTimings.toOpticalTick(gateStartTime);
-    optical_tick const stop = start + detTimings.toOpticalTicks
-      (util::quantities::nanosecond{ beamGate.Width() });
-
-    // we want to start a tick earlier, to see if a trigger is already there:
-    if (fTriggerOnTransition) start -= optical_time_ticks{ 1 };
-
-    // relative to the beam gate time (also simulation time for plain MC):
-    sim::BeamGateInfo const beamGateInBGTime{
-      toBeamGateTime(gateStartTime, detTimings).value(),
-      beamGate.Width(), beamGate.BeamType()
-      };
-    
-    while (start < stop) {
-      
-      WindowTriggerInfo_t triggerInfo = nextTrigger(start, stop);
-      if (!triggerInfo) break;
-      
-      // if detecting transitions, `start` will be kept at the closing of the
-      // current trigger;
-      // otherwise, after a dead time from the previous trigger
-      if (fTriggerOnTransition && (triggerInfo.info.atTick() == start)) {
-        // trigger at the very start means no transition occurred,
-        // need to look for another one
-        // shouldn't happen after the first trigger:
-        assert(triggerInfos.empty());
-        start = triggerInfo.info.endTick();
-        triggerInfo = nextTrigger(start, stop);
-        if (!triggerInfo) break;
-      }
-      
-      // FIXME what do we do with statistics and plots?
-//       plotInfo.eventTimes.add(eventTimestampInSeconds(event));
-      
-      mf::LogTrace(fLogCategory) << "Found a trigger at optical tick "
-        << triggerInfo.info.atTick() << " (" << start
-        << ") from window #" << triggerInfo.extra.windowIndex;
-      
-      // restart after some dead time (if may be infinite, so needs cap);
-      // if triggering on transitions, skip at least to the end of this trigger
-      start = fTriggerOnTransition
-        ? std::max(triggerInfo.info.endTick(), cappedSum(start, skipTicks))
-        : cappedSum(start, skipTicks);
-      
-      triggerInfos.push_back(std::move(triggerInfo));
-      
-    } // while
+    std::vector<WindowTriggerInfo_t> triggerInfos
+      = findTriggers(beamGate, gates, detTimings);
     
     if (!triggerInfos.empty()) ++fTriggerCount[iThr]; // keep the unique count
     
@@ -1724,6 +1680,14 @@ auto icarus::trigger::TriggerSimulationOnGates::produceForThreshold(
     //
     // create and store the data product
     //
+
+    // relative to the beam gate time (also simulation time for plain MC):
+    sim::BeamGateInfo const beamGateInBGTime{
+      toBeamGateTime(util::quantities::nanosecond{ beamGate.Start() }, detTimings)
+        .value(),
+      beamGate.Width(), beamGate.BeamType()
+      };
+
     auto [ gateTriggers, extraInfo ] = triggerInfoToTriggerData(
       detTimings, beamGateInBGTime, eventInfo, triggerNumber++,
       triggerInfos, PMTpairGates
@@ -1860,43 +1824,46 @@ void icarus::trigger::TriggerSimulationOnGates::printSummary() const {
 
 
 //------------------------------------------------------------------------------
-auto icarus::trigger::TriggerSimulationOnGates::toElectronicsTime(
-  util::quantities::nanosecond time, detinfo::DetectorTimings const& detTimings
-) const
+template <typename Time>
+auto icarus::trigger::TriggerSimulationOnGates::toElectronicsTime
+  (Time time, detinfo::DetectorTimings const& detTimings) const
   -> detinfo::timescales::electronics_time
 {
-  
-  switch (fBeamGateReference) {
-    case util::TimeScale::Electronics:
-      return detinfo::timescales::electronics_time{ time };
-    case util::TimeScale::BeamGate:
-      return detTimings.BeamGateTime() + nanoseconds{ time };
-    case util::TimeScale::Trigger:
-      return detTimings.toElectronicsTime
-        (detinfo::timescales::trigger_time{ time });
-      break;
-    case util::TimeScale::Simulation:
-      return detTimings.toElectronicsTime
-        (detinfo::timescales::simulation_time{ time });
-    default:
-      throw art::Exception{ art::errors::Configuration }
-        << "Conversion of times from reference '"
-        << TimeScaleSelector.get(fBeamGateReference).name()
-        << "' not supported.\n";
-  } // switch
-  
+  if constexpr(util::quantities::concepts::is_point_v<Time>) {
+    return detTimings.toElectronicsTime(time);
+  }
+  else { // plain time point, to be interpreted according to the configuration
+    switch (fBeamGateReference) {
+      case util::TimeScale::Electronics:
+        return detinfo::timescales::electronics_time{ time };
+      case util::TimeScale::BeamGate:
+        return detTimings.BeamGateTime() + nanoseconds{ time };
+      case util::TimeScale::Trigger:
+        return toElectronicsTime
+          (detinfo::timescales::trigger_time{ time }, detTimings);
+        break;
+      case util::TimeScale::Simulation:
+        return toElectronicsTime
+          (detinfo::timescales::simulation_time{ time }, detTimings);
+      default:
+        throw art::Exception{ art::errors::Configuration }
+          << "Conversion of times from reference '"
+          << TimeScaleSelector.get(fBeamGateReference).name()
+          << "' not supported.\n";
+    } // switch
+  } // if ... else
 } // icarus::trigger::TriggerSimulationOnGates::toElectronicsTime()
 
 
 //------------------------------------------------------------------------------
 template <typename Time>
 auto icarus::trigger::TriggerSimulationOnGates::toBeamGateTime
-  (Time time, detinfo::DetectorTimings const& detTimings) -> nanoseconds
+  (Time time, detinfo::DetectorTimings const& detTimings) const -> nanoseconds
 {
   // currently (LArSoft v11_00_00) `detinfo::DetectorTimings` does not support
   // beam gate timescale conversion, so we need to do it "by hand" from...
   // electronics time, as usual
-  return detTimings.toElectronicsTime(time) - detTimings.BeamGateTime();
+  return toElectronicsTime(time, detTimings) - detTimings.BeamGateTime();
 } // icarus::trigger::TriggerSimulationOnGates::toBeamGateTime()
 
 
@@ -1935,6 +1902,71 @@ std::uint64_t icarus::trigger::TriggerSimulationOnGates::TimestampToUTC
     : static_cast<std::uint64_t>(ts.timeHigh()) * 1'000'000'000ULL
       + static_cast<std::uint64_t>(ts.timeLow());
 } // icarus::trigger::TriggerSimulationOnGates::TimestampToUTC()
+
+
+//------------------------------------------------------------------------------
+auto icarus::trigger::TriggerSimulationOnGates::findTriggers(
+  sim::BeamGateInfo const& beamGate,
+  icarus::trigger::SlidingWindowPatternAlg::TriggerGates_t const& gates,
+  detinfo::DetectorTimings const& detTimings
+) const -> std::vector<WindowTriggerInfo_t> {
+
+  auto const nextTrigger
+    = [this, &gates, &detTimings](optical_tick start, optical_tick stop)
+    { return findFirstTrigger(start, stop, gates, detTimings); };
+    
+  std::vector<WindowTriggerInfo_t> triggerInfos;
+    
+  // move from configured time reference to electronics time scale:
+  auto const gateStartTime = toElectronicsTime
+    (util::quantities::nanosecond{ beamGate.Start() }, detTimings);
+
+  optical_tick start = detTimings.toOpticalTick(gateStartTime);
+  optical_tick const stop = start + detTimings.toOpticalTicks
+    (util::quantities::nanosecond{ beamGate.Width() });
+
+  // we want to start a tick earlier, to see if a trigger is already there:
+  if (fTriggerOnTransition) start -= optical_time_ticks{ 1 };
+
+  while (start < stop) {
+    
+    WindowTriggerInfo_t triggerInfo = nextTrigger(start, stop);
+    if (!triggerInfo) break;
+    
+    // if detecting transitions, `start` will be kept at the closing of the
+    // current trigger; otherwise, after a dead time from the previous trigger
+    // otherwise, after a dead time from the previous trigger
+    if (fTriggerOnTransition && (triggerInfo.info.atTick() == start)) {
+      // trigger at the very start means no transition occurred,
+      // need to look for another one
+      // shouldn't happen after the first trigger:
+      assert(triggerInfos.empty());
+      start = triggerInfo.info.endTick();
+      triggerInfo = nextTrigger(start, stop);
+      if (!triggerInfo) break;
+    }
+    
+    // FIXME what do we do with statistics and plots?
+//     plotInfo.eventTimes.add(eventTimestampInSeconds(event));
+    
+    mf::LogTrace(fLogCategory) << "Found a trigger at optical tick "
+      << triggerInfo.info.atTick() << " (" << start
+      << ") from window #" << triggerInfo.extra.windowIndex;
+    
+    // restart after some dead time (if may be infinite, so needs cap);
+    // if triggering on transitions, skip at least to the end of this trigger
+    start = fTriggerOnTransition
+      ? std::max
+       (triggerInfo.info.endTick(), cappedSum(start, fTicksSkippedAfterTrigger))
+      : cappedSum(start, fTicksSkippedAfterTrigger)
+      ;
+    
+    triggerInfos.push_back(std::move(triggerInfo));
+    
+  } // while
+  
+  return triggerInfos;
+} // icarus::trigger::TriggerSimulationOnGates::findTriggers()
 
 
 //------------------------------------------------------------------------------
@@ -2048,6 +2080,10 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
             assert(PMTpairGates);
             optical_tick const LVDSfreezeTick
               = detTimings.toOpticalTick(triggerTime + fLVDSstatusDelay);
+            mf::LogTrace(fLogCategory) << "Freezing LVDS states at tick "
+              << LVDSfreezeTick << " (" << triggerTime << " trigger + "
+              << fLVDSstatusDelay << " delay = "
+              << (triggerTime + fLVDSstatusDelay) << ")";
             LVDSbitArrays_t const LVDSbits
               = extractLVDSstatus(LVDSfreezeTick, *PMTpairGates);
             for (std::size_t const cryo
@@ -2281,6 +2317,20 @@ TH1* icarus::trigger::TriggerSimulationOnGates::makeHistogramFromBinnedContent(
   hist->SetEntries(static_cast<double>(total));
   return hist;
 } // icarus::trigger::TriggerSimulationOnGates::makeHistogramFromBinnedContent
+
+
+//------------------------------------------------------------------------------
+auto icarus::trigger::TriggerSimulationOnGates::skipTicksAfterTrigger() const
+  -> optical_time_ticks
+{
+  detinfo::DetectorTimings const detTimings
+    {art::ServiceHandle<detinfo::DetectorClocksService const>()->DataForJob() };
+  // after each trigger, skip
+  // at least one trigger resolution unit, and at least the dead time
+  return (fDeadTime == std::numeric_limits<nanoseconds>::max())
+    ? std::numeric_limits<optical_time_ticks>::max()
+    : detTimings.toOpticalTicks(std::max(fDeadTime, fTriggerTimeResolution));
+} // icarus::trigger::TriggerSimulationOnGates::skipTicksAfterTrigger()
 
 
 //------------------------------------------------------------------------------
