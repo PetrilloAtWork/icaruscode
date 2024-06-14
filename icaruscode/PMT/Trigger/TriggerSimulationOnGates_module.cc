@@ -291,12 +291,13 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *     `sbn::ExtraTriggerInfo` is provided; currently it is guaranteed to have:
  *     * `triggerTimestamp`: invalid timestamp if the trigger did not fire.
  *       Otherwise, if `TriggerTimestampFrom` is not empty, the timestamp is
- *       taken from `sbn::ExtraTriggerInfo::triggerTimestamp` (if valid) or
- *       `sbn::ExtraTriggerInfo::beamGateTimestamp`; if `TriggerTimestampFrom`
- *       is empty, from the _art_ event timestamp.
- *     * `beamGateTimestamp`: set accordingly to the relative time of the
- *       trigger vs. simulated beam gate opening, if the trigger happened.
- *       Otherwise, it will be set at the event time.
+ *       taken from the corresponding data product:
+ *       `sbn::ExtraTriggerInfo::triggerTimestamp`, if that value is valid, or
+ *       `sbn::ExtraTriggerInfo::beamGateTimestamp` otherwise; finally, if
+ *       `TriggerTimestampFrom` is empty, it's taken from _art_ event timestamp.
+ *     * `beamGateTimestamp`: absolute time of the beam gate opened for the
+ *       trigger simulation, set in the same reference as `triggerTimestamp`
+ *       above.
  *     * `sourceType`: interpreted according to the trigger bits of the input
  *       beam gate object, it may be `sbn::triggerSource::BNB`,
  *       `sbn::bits::triggerSource::NuMI` or `sbn::bits::triggerSource::Unknown`
@@ -652,6 +653,7 @@ class icarus::trigger::TriggerSimulationOnGates
   using OpticalTriggerGateData_t = icarus::trigger::OpticalTriggerGateData_t;
   using optical_tick = detinfo::timescales::optical_tick;
   using optical_time_ticks = detinfo::timescales::optical_time_ticks;
+  using electronics_time = detinfo::timescales::electronics_time;
   
   /// Information about the input for a single threshold.
   struct InputInfo_t {
@@ -667,8 +669,10 @@ class icarus::trigger::TriggerSimulationOnGates
   
   /// Event-level information.
   struct EventAux_t {
-    std::uint64_t time; ///< Event timestamp [ns]
-    unsigned int event; ///< Event number.
+    std::uint64_t time;            ///< Event timestamp [ns]
+    unsigned int event;            ///< Event number.
+    electronics_time triggerTime;  ///< Time of hardware trigger.
+    electronics_time beamGateTime; ///< Time of hardware beam gate.
   };
 
   /// Content for future histograms, binned.
@@ -956,7 +960,7 @@ class icarus::trigger::TriggerSimulationOnGates
    * scale.
    */
   template <typename Time>
-  detinfo::timescales::electronics_time toElectronicsTime
+  electronics_time toElectronicsTime
     (Time time, detinfo::DetectorTimings const& detTimings) const;
   
   /**
@@ -988,8 +992,25 @@ class icarus::trigger::TriggerSimulationOnGates
   static double eventTimestampInSeconds(art::Event const& event);
   //@}
   
+  
+  /**
+   * @brief Converts a time into an absolute UTC timestamp.
+   * @param t time to convert, in electronics time scale
+   * @param eventInfo information from the event (only trigger times are used)
+   * @return the timestamp in UTC [ns]
+   * 
+   * This method translates the specified time `t` from electronics time into
+   * an absolute UTC timestamp. It bridges between the two scales by comparing
+   * the same time point (the hardware trigger) in the UTC and electronics time
+   * scales; this information is expected to be part of the `eventInfo` content,
+   * in `EventAux_t::time` and `EventAux_t::triggerTime` respectively.
+   */
+  std::uint64_t electronicsTimeToTimestamp
+    (electronics_time t, EventAux_t const& eventInfo) const;
+  
   /// Fills an `EventAux_t` from the information found in the argument.
-  EventAux_t extractEventInfo(art::Event const& event) const;
+  EventAux_t extractEventInfo
+    (art::Event const& event, detinfo::DetectorTimings const& detTimings) const;
   
   /// Converts a standard _art_ timestamp into an UTC time [ns]
   static std::uint64_t TimestampToUTC(art::Timestamp const& ts);
@@ -1663,7 +1684,7 @@ auto icarus::trigger::TriggerSimulationOnGates::produceForThreshold(
   std::unique_ptr<sbn::ExtraTriggerInfo> firstExtraInfo;
   unsigned int triggerNumber = firstTriggerNumber;
   
-  EventAux_t const eventInfo = extractEventInfo(event);
+  EventAux_t const eventInfo = extractEventInfo(event, detTimings);
   
   for (sim::BeamGateInfo const& beamGate: beamGates) {
     
@@ -1827,7 +1848,7 @@ void icarus::trigger::TriggerSimulationOnGates::printSummary() const {
 template <typename Time>
 auto icarus::trigger::TriggerSimulationOnGates::toElectronicsTime
   (Time time, detinfo::DetectorTimings const& detTimings) const
-  -> detinfo::timescales::electronics_time
+  -> electronics_time
 {
   if constexpr(util::quantities::concepts::is_point_v<Time>) {
     return detTimings.toElectronicsTime(time);
@@ -1835,7 +1856,7 @@ auto icarus::trigger::TriggerSimulationOnGates::toElectronicsTime
   else { // plain time point, to be interpreted according to the configuration
     switch (fBeamGateReference) {
       case util::TimeScale::Electronics:
-        return detinfo::timescales::electronics_time{ time };
+        return electronics_time{ time };
       case util::TimeScale::BeamGate:
         return detTimings.BeamGateTime() + nanoseconds{ time };
       case util::TimeScale::Trigger:
@@ -1869,7 +1890,8 @@ auto icarus::trigger::TriggerSimulationOnGates::toBeamGateTime
 
 //------------------------------------------------------------------------------
 auto icarus::trigger::TriggerSimulationOnGates::extractEventInfo
-  (art::Event const& event) const -> EventAux_t
+  (art::Event const& event, detinfo::DetectorTimings const& detTimings) const
+  -> EventAux_t
 {
   std::uint64_t timestamp;
   if (fTriggerTimestampFrom.empty()) timestamp = TimestampToUTC(event.time());
@@ -1884,6 +1906,8 @@ auto icarus::trigger::TriggerSimulationOnGates::extractEventInfo
   return {
       timestamp      // time
     , event.event()  // event
+    , detTimings.TriggerTime()     // hardware trigger time (relative)
+    , detTimings.BeamGateTime()    // hardware beam gate time (relative)
     };
 } // icarus::trigger::TriggerSimulationOnGates::extractEventInfo()
 
@@ -1998,7 +2022,7 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
   std::vector<OpticalTriggerGateData_t> const* PMTpairGates
 ) const {
   
-  detinfo::timescales::electronics_time const beamTime
+  electronics_time const beamTime
     = detTimings.BeamGateTime() + nanoseconds{ beamGate.Start() };
   TriggerBits_t const beamBits = fBeamBits.value_or(makeTriggerBits(beamGate));
   
@@ -2011,18 +2035,18 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
   extraInfo.sourceType  = beamTypeToTriggerSource(beamGate.BeamType());
   extraInfo.gateID      = eventInfo.event;
   extraInfo.gateCount   = eventInfo.event;
-  extraInfo.beamGateTimestamp = eventInfo.time;
+  extraInfo.beamGateTimestamp = electronicsTimeToTimestamp(beamTime, eventInfo);
   
   TriggerBits_t retriggerMask { 0 };
   bool fillExtraInfo = fExtraInfo;
   for (WindowTriggerInfo_t const& trInfo: info) {
     
     if (trInfo.info.fired()) { // trigger fired
-      detinfo::timescales::electronics_time const triggerTime
+      electronics_time const triggerTime
         = detTimings.toElectronicsTime(trInfo.info.atTick());
       
       // include the delay from timestamping (and all other fixed delays)
-      detinfo::timescales::electronics_time const timestampedTriggerTime
+      electronics_time const timestampedTriggerTime
         = triggerTime + fTriggerDelay;
       
       // find the location and set the bits accordingly
@@ -2046,11 +2070,9 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
         
         // if this is first trigger in the beam gate, fill ExtraTriggerInfo anew
         if (extraInfo.triggerID == sbn::ExtraTriggerInfo::NoID) {
-          nanoseconds const relTrigTime = timestampedTriggerTime - beamTime;
           
-          extraInfo.triggerTimestamp  = eventInfo.time;
-          extraInfo.beamGateTimestamp = extraInfo.triggerTimestamp
-            - static_cast<std::int64_t>(std::round(relTrigTime.value()));
+          extraInfo.triggerTimestamp
+            = electronicsTimeToTimestamp(timestampedTriggerTime, eventInfo);
           
           extraInfo.triggerID    = triggerNumber;
           extraInfo.triggerCount = triggerNumber;
@@ -2112,8 +2134,7 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
       
       if (fillExtraInfo) {
         extraInfo.triggerTimestamp  = sbn::ExtraTriggerInfo::NoTimestamp;
-        
-        extraInfo.triggerID    = sbn::ExtraTriggerInfo::NoID;
+        extraInfo.triggerID = sbn::ExtraTriggerInfo::NoID;
       } // if extra info
     } // if fired... else
     
@@ -2331,6 +2352,13 @@ auto icarus::trigger::TriggerSimulationOnGates::skipTicksAfterTrigger() const
     ? std::numeric_limits<optical_time_ticks>::max()
     : detTimings.toOpticalTicks(std::max(fDeadTime, fTriggerTimeResolution));
 } // icarus::trigger::TriggerSimulationOnGates::skipTicksAfterTrigger()
+
+
+//------------------------------------------------------------------------------
+std::uint64_t
+icarus::trigger::TriggerSimulationOnGates::electronicsTimeToTimestamp
+  (electronics_time t, EventAux_t const& eventInfo) const
+  { return eventInfo.time + std::llround((t - eventInfo.triggerTime).value()); }
 
 
 //------------------------------------------------------------------------------
