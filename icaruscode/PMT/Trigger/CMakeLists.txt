@@ -63,6 +63,8 @@ cet_build_plugin(DynamicTriggerGateBuilderTool art::tool LIBRARIES PRIVATE ${TOO
 cet_build_plugin(ExtractEnergyDepositionSummary art::module LIBRARIES PRIVATE ${MODULE_LIBRARIES})
 cet_build_plugin(FixedTriggerGateBuilderTool art::tool LIBRARIES PRIVATE ${TOOL_LIBRARIES})
 cet_build_plugin(LVDSgates art::module LIBRARIES PRIVATE ${MODULE_LIBRARIES})
+cet_build_plugin(TrailingFixedTriggerGateBuilderTool art::tool LIBRARIES PRIVATE ${TOOL_LIBRARIES})
+cet_build_plugin(TrailingDynamicTriggerGateBuilderTool art::tool LIBRARIES PRIVATE ${TOOL_LIBRARIES})
 
 
 cet_build_plugin(WriteBeamGateInfo art::module LIBRARIES PRIVATE
