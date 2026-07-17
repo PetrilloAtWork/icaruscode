@@ -219,6 +219,8 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *     only one trigger will be found per input gate.
  * * `TriggerInputDelay` (time, default: `0 ns`): fixed time it takes the input
  *     signal on the PMT waveform to get to the trigger logic evaluation.
+ * * `FPGAinputDelay` (time, default: `0 ns`): fixed time it takes FPGA to read
+ *     the input signal after the beam gate is open.
  * * `TriggerOutputDelay` (time, default: `0 ns`): fixed time it takes to the
  *     trigger to evaluate the logic, produce a result and timestamp it.
  *     of all the triggers.
@@ -417,6 +419,11 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *    input gets to the trigger logic (mostly due to hardware discrimination and
  *    formation of LVDS signals); when the beam gate opens, the input it sees is
  *    the one from the past that was delayed by this amount.
+ *  * The "FPGA input" delay (`FPGAinputDelay`) represents the delay by the FPGA
+ *    to read the input information. It is on top of `TriggerInputDelay`, but
+ *    this one also affects the `beamToTrigger` tick counters (e.g. with a delay
+ *    of 50 ns `beamToTrigger` will start from the value `50` instead of `0`);
+ *    the total width of the gate is not affected.
  *  * The "output" delay (`TriggerOutputDelay`) represents the time from when
  *    the input is available for logic evaluation to when eventual trigger is
  *    timestamped.
@@ -433,9 +440,9 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *    and the LVDS freezing delay.
  *  * Trigger time (in electronics time) and timestamp include both the trigger
  *    input and output delays.
- *  * `beamToTrigger` fields are deliberately excluded from all delay, since
- *    they are based on the count (starting with 1) of the hardware tick at
- *    which the trigger logic evaluated true.
+ *  * `beamToTrigger` fields are deliberately excluded from all delays except
+ *    for `FPGAinputDelay`, since they are based on the count (starting with 1)
+ *    of the hardware tick at which the trigger logic evaluated true.
  * 
  * #### Calibrating the delays and the beam gate
  * 
@@ -450,6 +457,10 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  * 2. The total delay (input + output) is the difference between the time of the
  *    emulated trigger and the time of the hardware trigger. A few tens of
  *    triggers are sufficient to clearly identify the value of this difference.
+ * 3. The FPGA input delay is the residual shift in the distribution of
+ *    `beamToTrigger` difference (hardware minus emulation). Note that this
+ *    difference is affected by the rough discretization of the FPGA tick
+ *    duration, so it is at some level ambiguous.
  * 
  * The LVDS freezing delay is instead more complicate, needing to compare the
  * hardware and emulated bits with different delays.
@@ -460,10 +471,10 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  * However, the alignment of the gate to the neutrino spill needs to be tuned to
  * reflect the one in data. The target can be measured from large distributions
  * of triggered events acquired when a neutrino beam was turned on: it is the
- * time from the first trigger (which in data has a `TriggerInputDelay` delay
- * with respect to the opening of the beam gate) of the very first trigger from
- * neutrino that can be observed. This will be an estimation, the less rough
- * the more neutrino events are in the distribution.
+ * time from the first trigger (which in data has a `TriggerInputDelay +
+ * `FPGAinputDelay` delay with respect to the opening of the beam gate) of the
+ * very first trigger from neutrino that can be observed. This will be an
+ * estimation, the less rough the more neutrino events are in the distribution.
  * While it is possible to calibrate the beam gate start to have that time point
  * at the correct position of the trigger time profile (i.e. trigger time minus
  * beam gate start time), simulation has information enough to predict it.
@@ -696,6 +707,12 @@ class icarus::trigger::TriggerSimulationOnGates
       0_ns // default
       };
     
+    fhicl::Atom<nanoseconds> FPGAinputDelay {
+      Name("FPGAinputDelay"),
+      Comment("delay of gate in FPGA, shifting the evaluation gate"),
+      0_ns // default
+      };
+    
     fhicl::Atom<nanoseconds> TriggerOutputDelay {
       Name("TriggerOutputDelay"),
       Comment("trigger tagging delay, added to the trigger times"),
@@ -862,6 +879,7 @@ class icarus::trigger::TriggerSimulationOnGates
   
   nanoseconds const fDeadTime; ///< Veto time after a trigger in a gate.
   
+  nanoseconds const fFPGAinputDelay; ///< Delay of FPGA input w.r.t. beam gate.
   nanoseconds const fTriggerInputDelay; ///< Delay of input w.r.t. beam gate.
   nanoseconds const fTriggerOutputDelay; ///< Delay of trigger evaluation.
   
@@ -1013,7 +1031,7 @@ class icarus::trigger::TriggerSimulationOnGates
    * Each trigger is filled as described in `findFirstTrigger()`. In particular,
    * the trigger tick is the tick when the requirements where met, and because
    * of the trigger input delay it can be earlier than the beam gate opening
-   * time.
+   * time. The tick count also includes the effect of the FPGA delay.
    */
   std::vector<WindowTriggerInfo_t> findTriggers(
     sim::BeamGateInfo const& beamGate,
@@ -1252,6 +1270,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fBeamGateTimestampFrom(config().BeamGateTimestampFrom())
   , fTriggerOnTransition  (config().TriggerOnTransition())
   , fDeadTime             (config().DeadTime())
+  , fFPGAinputDelay       (config().FPGAinputDelay())
   , fTriggerInputDelay    (config().TriggerInputDelay())
   , fTriggerOutputDelay   (config().TriggerOutputDelay())
   , fLVDSstatusDelay      (config().LVDSstatusDelay())
@@ -1388,6 +1407,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
     log << "\nOther parameters:"
       << "\n * LVDS requirements for the trigger: " << fPattern.description()
       << "\n * trigger time resolution: " << fTriggerTimeResolution
+      << "\n * delay of input LVDS evaluation by the FPGA: " << fFPGAinputDelay
       << "\n * delay of input LVDS to the trigger logic: " << fTriggerInputDelay
       << "\n * delay from trigger evaluation to timestamping: "
         << fTriggerOutputDelay
@@ -2171,19 +2191,21 @@ auto icarus::trigger::TriggerSimulationOnGates::findTriggers(
     
   // relative to the beam gate time (also simulation time for MC);
   // because the LVDS input arrives late, when we open the gate we still see
-  // older input; so we point our algorithm toward the past
+  // older input; so we point our algorithm toward the past;
+  // but we also add the delay from the FPGA to evaluate the input.
   electronics_time const gateStartTime = toElectronicsTime
     (util::quantities::nanosecond{ beamGate.Start() }, detTimings);
-  optical_tick start
-    = detTimings.toOpticalTick(gateStartTime - fTriggerInputDelay);
+  optical_tick start =
+    detTimings.toOpticalTick(gateStartTime - fTriggerInputDelay - fFPGAinputDelay);
   optical_tick const stop = start + detTimings.toOpticalTicks
     (util::quantities::nanosecond{ beamGate.Width() });
   
   mf::LogTrace(fLogCategory)
     << "Looking for a trigger between ticks " << start << " and " << stop
-    << " (from gate start " << gateStartTime
-    << " [electronics time] including a " << fTriggerInputDelay
-    << " delay on input)";
+    << " (from gate start "
+    << gateStartTime << " [electronics time] including a "
+    << fTriggerInputDelay << " delay on trigger input plus a "
+    << fFPGAinputDelay << " delay on FPGA input)";
   
   // we want to start a tick earlier, to see if a trigger is already there:
   if (fTriggerOnTransition) start -= optical_time_ticks{ 1 };
@@ -2291,7 +2313,8 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
       // timestamp, the output delay must be added too.
       electronics_time const triggerTime
         = detTimings.toElectronicsTime(trInfo.info.atTick());
-      electronics_time const triggerFireTime = triggerTime + fTriggerInputDelay;
+      electronics_time const triggerFireTime
+        = triggerTime + fTriggerInputDelay + fFPGAinputDelay;
       electronics_time const timestampedTriggerTime
         = triggerFireTime + fTriggerOutputDelay;
       mf::LogTrace(fLogCategory)
@@ -2341,7 +2364,8 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
           extraInfo.triggerLocationBits = triggerLocationBits;
           
           // include the input delay only
-          nanoseconds const beamToTrigger = triggerFireTime - gateTime;
+          nanoseconds const beamToTrigger
+            = triggerFireTime + fFPGAinputDelay - gateTime;
           
           if (triggerLocationBits & mask(sbn::bits::triggerLocation::CryoEast))
             setCryoTrigger(sbn::ExtraTriggerInfo::EastCryostat, beamToTrigger);
