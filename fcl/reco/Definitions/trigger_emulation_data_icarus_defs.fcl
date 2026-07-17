@@ -150,6 +150,7 @@ trigSimTemplate: {
   TriggerTimeResolution: "8 ns"
   
   # from triggeremu_settings_icarus.fcl via trigger_emulation_data_config_icarus.fcl:
+  FPGAinputDelay:        @local::triggeremu_config_icarus.settings.FPGAinputDelay
   TriggerInputDelay:     @local::triggeremu_config_icarus.settings.TriggerInputDelay
   TriggerOutputDelay:    @local::triggeremu_config_icarus.settings.TriggerOutputDelay
   

@@ -349,6 +349,7 @@ icarus_region_finder: {
 # since they are anyway uncertain because of their jitters.
 # Run3 refers to the "stable" part from April on.
 # 
+# TODO update to include `FPGAinputDelay`
 # A model of how times go in triggering:
 # 
 # | cosmic ray crosses (just in time for being triggered, whatever that time is)
@@ -378,7 +379,8 @@ icarus_region_finder: {
 #  * `TriggerTime() - BeamGateTime()` for the beam gate 
 # 
 # 
-# The "trigger delay" turns into `TriggerInputDelay` of the simulation.
+# The "trigger delay" turns into `FPGAinputDelay` + `TriggerInputDelay` of the
+# simulation.
 # The starting of the beam gate is contributed by:
 #  1. the neutrino propagation delay (35 ns)
 #  2. the PMT average cable delay (+265 ns)
@@ -397,6 +399,7 @@ icarus_triggertiming_Run2: {
   BNB:  { Start:  { SetTo: "-0.050 us" } Width:  { SetTo:  "2.1 us" } }
   NuMI: { Start:  { SetTo: "-0.150 us" } Width:  { SetTo: "10.2 us" } }
   
+  FPGAinputDelay:     "0 ns"
   TriggerInputDelay:  "0 ns"
   TriggerOutputDelay: "0 ns"
   TriggerLVDSdelay:   "0 ns"
@@ -407,6 +410,7 @@ icarus_triggertiming_Run3: {
   BNB:  { Start:  { SetTo: "-0.150 us" } Width:  { SetTo:  "2.1 us" } }
   NuMI: { Start:  { SetTo: "-0.250 us" } Width:  { SetTo: "10.2 us" } }
   
+  FPGAinputDelay:     "0 ns"
   TriggerInputDelay:  "0 ns"
   TriggerOutputDelay: "0 ns"
   TriggerLVDSdelay:   "0 ns"
@@ -418,7 +422,8 @@ icarus_triggertiming_Run4: {
   BNB:  { Start:  { SetTo: "-0.150 us" } Width:  { SetTo:  "2.1 us" } }
   NuMI: { Start:  { SetTo: "-0.250 us" } Width:  { SetTo: "10.2 us" } }
   
-  TriggerInputDelay:  " 90 ns" # start of hardware trigger - beam gate profile
+  FPGAinputDelay:     " 36 ns" # residual shift of beamToTrigger in majority emulation
+  TriggerInputDelay:  " 54 ns" # start of hardware trigger - beam gate profile - FPGA input delay
   TriggerOutputDelay: "225 ns" # +/- 12 ns: emulated trigger time minus hardware trigger time
   TriggerLVDSdelay:     "0 ns"
   

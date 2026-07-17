@@ -110,6 +110,7 @@ triggeremu_data_config_icarus.settings.EnabledWindowsSlidingE                  :
 triggeremu_data_config_icarus.settings.EnabledWindowsSlidingW                  : @local::triggeremu_config_icarus.settings.EnabledWindowsSlidingW
 triggeremu_data_config_icarus.settings.SlidingWindowTriggerPatterns            : @local::triggeremu_config_icarus.settings.SlidingWindowTriggerPatterns
 # TODO: the following settings are for Run2 only
+triggeremu_data_config_icarus.settings.FPGAinputDelay                          : @local::icarus_triggertiming.FPGAinputDelay
 triggeremu_data_config_icarus.settings.TriggerInputDelay                       : @local::icarus_triggertiming.TriggerInputDelay
 triggeremu_data_config_icarus.settings.TriggerOutputDelay                      : @local::icarus_triggertiming.TriggerOutputDelay
 
