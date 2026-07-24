@@ -72,6 +72,7 @@ triggerSimTemplate: {
   # Beam gate:
   # duration (BNB: 1.6 us; NuMI: 9.5 us)
   BeamGates: triggersimgates
+  BeamGateReference: Simulation # time 0 of the gate above is generation time 0
   
   # we learn the bits from the beam gate type
   # (non a great deal... hope it doesn't matter(TM))

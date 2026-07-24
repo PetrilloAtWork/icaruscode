@@ -105,8 +105,8 @@ triggeremu_config_icarus.settings.missing_pmt_channels:
 #
 
 # settings imported from `trigger_icarus.fcl`
-triggeremu_config_icarus.settings.FPGAinputDelay: @local::icarus_triggertiming.FPGAinputDelay
 triggeremu_config_icarus.settings.TriggerInputDelay: @local::icarus_triggertiming.TriggerInputDelay
+triggeremu_config_icarus.settings.FPGAoutputDelay: @local::icarus_triggertiming.FPGAoutputDelay
 triggeremu_config_icarus.settings.TriggerOutputDelay: @local::icarus_triggertiming.TriggerOutputDelay
 
 
