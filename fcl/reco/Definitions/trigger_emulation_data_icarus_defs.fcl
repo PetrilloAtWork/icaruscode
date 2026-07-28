@@ -147,7 +147,7 @@ trigSimTemplate: {
   EventTimeBinning:       900 # seconds-> 15'
   
   # for... nothing
-  TriggerTimeResolution: "8 ns"
+  TriggerLogicTick:     "25 ns"
   
   # from triggeremu_settings_icarus.fcl via trigger_emulation_data_config_icarus.fcl:
   TriggerInputDelay:     @local::triggeremu_config_icarus.settings.TriggerInputDelay

@@ -315,8 +315,8 @@ triggeremu_data_config_icarus.producers: {
     # for trigger time plots:
     EventTimeBinning: 900 # seconds-> 15'
     
-    # for... nothing
-    TriggerTimeResolution: "25 ns"
+    # for trigger logic discretization
+    TriggerLogicTick: "25 ns"
 
     # name of the category used for the output
     LogCategory: "TriggerEmuSlidingWindowTriggerSimulationOR"

@@ -369,7 +369,7 @@ icarus_standard_triggersim: {
       Thresholds:            [ @local::icarus_triggergate_basic.SelectedThreshold ]
       Pattern:               @local::icarus_triggergate_basic.SelectedPattern
       BeamGates:             triggersimgates
-      TriggerTimeResolution: "8 ns" # this should probably be 12 or 24 ns
+      TriggerLogicTick:     "25 ns"
       FPGAoutputDelay:       @local::triggeremu_config_icarus.settings.FPGAoutputDelay  # triggeremu_settings_icarus.fcl
       TriggerInputDelay:     @local::triggeremu_config_icarus.settings.TriggerInputDelay  # triggeremu_settings_icarus.fcl
       TriggerOutputDelay:    @local::triggeremu_config_icarus.settings.TriggerOutputDelay  # triggeremu_settings_icarus.fcl
