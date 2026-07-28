@@ -81,6 +81,7 @@
 #include <algorithm> // std::fill(), std::any_of(), std::find()
 #include <map>
 #include <vector>
+#include <iomanip> // std::setprecision()
 #include <iterator> // std::make_move_iterator()
 #include <memory> // std::make_unique()
 #include <string>
@@ -744,9 +745,9 @@ class icarus::trigger::TriggerSimulationOnGates
       NTriggerBits
       };
     
-    fhicl::Atom<nanoseconds> TriggerTimeResolution {
-      Name("TriggerTimeResolution"),
-      Comment("resolution of trigger in time"),
+    fhicl::Atom<nanoseconds> TriggerLogicTick {
+      Name("TriggerLogicTick"),
+      Comment("duration of a tick for the trigger logic hardware"),
       25_ns
       };
     
@@ -798,6 +799,8 @@ class icarus::trigger::TriggerSimulationOnGates
   using optical_tick = detinfo::timescales::optical_tick;
   using optical_time_ticks = detinfo::timescales::optical_time_ticks;
   using electronics_time = detinfo::timescales::electronics_time;
+  
+  using FPGAtick_t = std::ptrdiff_t; ///< Type for a FPGA tick number.
   
   /// Information about the input for a single threshold.
   struct InputInfo_t {
@@ -873,6 +876,8 @@ class icarus::trigger::TriggerSimulationOnGates
   
   art::InputTag const fBeamGateTimestampFrom; ///< Tag for beam gate timestamp.
   
+  nanoseconds const fTriggerLogicTick; ///< Trigger logic hardware tick.
+  
   /// Whether to trigger only the moment requirements are met.
   bool const fTriggerOnTransition;
   
@@ -888,8 +893,6 @@ class icarus::trigger::TriggerSimulationOnGates
   TriggerBits_t const fRetriggeringMask;
   
   TriggerBits_t const fCryostatZeroMask; ///< Bit mask for cryostat `0`.
-  
-  nanoseconds const fTriggerTimeResolution; ///< Trigger resolution in time.
   
   double const fEventTimeBinning; ///< Trigger time plot binning [s]
   
@@ -917,7 +920,7 @@ class icarus::trigger::TriggerSimulationOnGates
   
   // --- BEGIN Internal variables ----------------------------------------------
   
-  optical_time_ticks const fTicksSkippedAfterTrigger;
+  FPGAtick_t const fFPGAticksSkippedAfterTrigger;
   
   /// Output data product instance names (same order as `fInputInfo`).
   std::vector<std::string> fOutputInstances;
@@ -1148,8 +1151,8 @@ class icarus::trigger::TriggerSimulationOnGates
     ) const;
   
   
-  /// Returns the amount of ticks configured to be skipped after a trigger.
-  optical_time_ticks skipTicksAfterTrigger() const;
+  /// Returns the amount of FPGA ticks configured to be skipped after a trigger.
+  FPGAtick_t skipTicksAfterTrigger() const;
   
   //@{
   /// Returns the time of the event in seconds from The Epoch.
@@ -1241,7 +1244,74 @@ namespace {
   
   
   // ---------------------------------------------------------------------------
+  /// Utility to round and convert times to clock ticks.
+  template <typename Tick = std::ptrdiff_t>
+  class DiscreteTime {
+    
+      public:
+    using Tick_t = Tick; ///< Type of tick number.
+    
+    using nanoseconds = util::quantities::intervals::nanoseconds;
+  using electronics_time = detinfo::timescales::electronics_time;
+    
+    constexpr DiscreteTime(
+      detinfo::DetectorTimings const& detTimings,
+      nanoseconds tickDuration, electronics_time refTime = { 0_ns },
+      double relOffset = 0.0
+      )
+      : fDetTimings{ detTimings }
+      , fInTickOffset{ relOffset * fTickDuration }
+      , fRefTime{ refTime + fInTickOffset }, fTickDuration{ tickDuration }
+      { assert((relOffset >= 0.0) && (relOffset < 1.0)); }
+    
+    constexpr electronics_time refTime() const { return fRefTime-fInTickOffset; }
+    constexpr nanoseconds tickDuration() const { return fTickDuration; }
+    
+    constexpr double fractTick(electronics_time time) const
+      { return (time - fRefTime) / fTickDuration; }
+    constexpr Tick_t floorTick(electronics_time time) const
+      { return static_cast<Tick_t>(std::floor(fractTick(time))); }
+    constexpr Tick_t ceilTick(electronics_time time) const
+      { return static_cast<Tick_t>(std::ceil(fractTick(time))); }
+    
+    template <typename T>
+    constexpr Tick_t toTick(T t) const
+      { return floorTick(fDetTimings.toElectronicsTime(t)); }
+    
+    template <typename T>
+    constexpr electronics_time toTime(T t) const
+      { 
+        if constexpr(isTick<T>()) { return fRefTime + t * fTickDuration; }
+        else return toTime(toTick(t));
+      }
+    
+      private:
+    
+    detinfo::DetectorTimings const& fDetTimings;
+    
+    nanoseconds const fInTickOffset;
+    electronics_time const fRefTime; // already includes the in-tick offset
+    nanoseconds const fTickDuration;
+    
+    template <typename T>
+    static constexpr bool isElecTime()
+      { return std::is_same_v<std::decay_t<T>, electronics_time>; }
+    template <typename T>
+    static constexpr bool isTick() { return std::is_convertible_v<T, Tick_t>; }
+    
+  }; // DiscreteTime
+
+  //----------------------------------------------------------------------------
+  /// Sadly, adding an offset to a tick is quite more complicate than it should.
+  template <typename Tick>
+  constexpr Tick incrementTick(Tick tick, typename Tick::value_t offset = 1) {
+    using TickInterval_t = typename Tick::interval_t;
+    return tick + TickInterval_t{ offset };
+  }
   
+  
+  //----------------------------------------------------------------------------
+
 } // local namespace
 
 
@@ -1264,6 +1334,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fEmitEmpty            (config().EmitEmpty())
   , fExtraInfo            (config().ExtraInfo())
   , fBeamGateTimestampFrom(config().BeamGateTimestampFrom())
+  , fTriggerLogicTick     (config().TriggerLogicTick())
   , fTriggerOnTransition  (config().TriggerOnTransition())
   , fDeadTime             (config().DeadTime())
   , fTriggerInputDelay    (config().TriggerInputDelay())
@@ -1272,7 +1343,6 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fLVDSstatusDelay      (config().LVDSstatusDelay())
   , fRetriggeringMask     (bitMask<TriggerBits_t>(config().RetriggeringBit()))
   , fCryostatZeroMask     (bitMask<TriggerBits_t>(config().CryostatFirstBit()))
-  , fTriggerTimeResolution(config().TriggerTimeResolution())
   , fEventTimeBinning     (config().EventTimeBinning())
   , fLogCategory          (config().LogCategory())
   , fSaveLVDSbits         (fExtraInfo && !config().LVDSgatesTag().empty())
@@ -1280,7 +1350,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fOutputDir (*art::ServiceHandle<art::TFileService>())
   , fChannelMapCacheGuard{ "PMT" } // track the PMT cache only
   // internal and cached
-  , fTicksSkippedAfterTrigger{ skipTicksAfterTrigger() }
+  , fFPGAticksSkippedAfterTrigger{ skipTicksAfterTrigger() }
   , fWindowMapMan
     { *lar::providerFrom<geo::Geometry>(),
       art::ServiceHandle<geo::WireReadout const>()->Get(),
@@ -1291,15 +1361,15 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fEventPlotInfo{
         BinnedContent_t{ fEventTimeBinning }  // eventTimes
       , BinnedContent_t{                      // HWtrigTimeVsBeam
-          fTriggerTimeResolution.convertInto
+          fTriggerLogicTick.convertInto
             <detinfo::timescales::trigger_time::interval_t>().value()
         }
       , BinnedContent_t{                      // triggerTimesVsHWtrig
-          fTriggerTimeResolution.convertInto
+          fTriggerLogicTick.convertInto
             <detinfo::timescales::trigger_time::interval_t>().value()
         }
       , BinnedContent_t{                      // triggerTimesVsBeam
-          fTriggerTimeResolution.convertInto
+          fTriggerLogicTick.convertInto
             <detinfo::timescales::trigger_time::interval_t>().value()
         }
     }
@@ -1322,9 +1392,9 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   fTriggerCount = std::vector<std::atomic<unsigned int>>(fInputInfo.size());
   std::fill(fTriggerCount.begin(), fTriggerCount.end(), 0U);
   
-  if ((fTriggerTimeResolution <= 0_ns) && (fDeadTime <= 0_ns)) {
+  if (fTriggerLogicTick <= 0_ns) {
     throw art::Exception{ art::errors::Configuration }
-      << "Either trigger resolution or dead time must be larger than 0.\n";
+      << "Trigger logic tick must be larger than 0.\n";
   }
 
   //
@@ -1401,7 +1471,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
     }
     log << "\nOther parameters:"
       << "\n * LVDS requirements for the trigger: " << fPattern.description()
-      << "\n * trigger time resolution: " << fTriggerTimeResolution
+      << "\n * trigger logic hardware tick: " << fTriggerLogicTick
       << "\n * delay of trigger logic response by FPGA: " << fFPGAoutputDelay
       << "\n * delay of input LVDS to the trigger logic: " << fTriggerInputDelay
       << "\n * delay from trigger evaluation to timestamping: "
@@ -1616,7 +1686,7 @@ void icarus::trigger::TriggerSimulationOnGates::initializePlots() {
     (const_cast<TH1*>(Eff->GetTotalHistogram())->GetXaxis(), thresholdLabels);
   
   detinfo::timescales::optical_time_ticks const triggerResolutionTicks{
-    icarus::ns::util::makeDetTimings().toOpticalTicks(fTriggerTimeResolution)
+    icarus::ns::util::makeDetTimings().toOpticalTicks(fTriggerLogicTick)
     };
   
   auto const& beamGateTicks = beamGate.tickRange();
@@ -1650,7 +1720,7 @@ void icarus::trigger::TriggerSimulationOnGates::initializePlots() {
     icarus::ns::util::BinningSpecs{
       (- beamGate.length() - beamPlotPadding).value(),
       (beamGate.length() + beamPlotPadding).value(),
-      fTriggerTimeResolution.convertInto<trigger_time::interval_t>().value()
+      fTriggerLogicTick.convertInto<trigger_time::interval_t>().value()
       },
       0.0
     );
@@ -1668,7 +1738,7 @@ void icarus::trigger::TriggerSimulationOnGates::initializePlots() {
     icarus::ns::util::BinningSpecs{
       (-beamPlotPadding).value(),
       (beamGate.length() + beamPlotPadding).value(),
-      fTriggerTimeResolution.convertInto<trigger_time::interval_t>().value()
+      fTriggerLogicTick.convertInto<trigger_time::interval_t>().value()
       },
       0.0
     );
@@ -2087,8 +2157,9 @@ auto icarus::trigger::TriggerSimulationOnGates::extractEventInfo
     <<   "Event number:      " << event.event()
     << "\nEvent time:        " << TimestampToUTC(event.time())
     << "\nFrom service:"
-    << "\n  trigger time:    " << detTimings.TriggerTime()
     << "\n  beam gate time:  " << detTimings.BeamGateTime()
+    << "\n  trigger time:    " << detTimings.TriggerTime()
+      << " (+" << (detTimings.TriggerTime() - detTimings.BeamGateTime()) << ")"
     ;
   
   // 1. defaults
@@ -2112,7 +2183,7 @@ auto icarus::trigger::TriggerSimulationOnGates::extractEventInfo
       break;
     
     eventInfo.absTime = extraInfo.triggerTimestamp;
-    log
+    log << std::fixed << std::setprecision(3) // "permanent"
       << "\nFrom trigger data product ('" << fBeamGateTimestampFrom.encode()
         << "')"
       << "\n  event time:      " << timestampToStr(eventInfo.absTime)
@@ -2131,8 +2202,9 @@ auto icarus::trigger::TriggerSimulationOnGates::extractEventInfo
       eventInfo.beamGateTime = electronics_time{ trig->BeamGateTime() };
       eventInfo.relTime = eventInfo.beamGateTime;
       log
-        << "\n  trigger time:    " << eventInfo.triggerTime
         << "\n  beam gate time:  " << eventInfo.beamGateTime << " [used]"
+        << "\n  trigger time:    " << eventInfo.triggerTime
+          << " (+" << (eventInfo.triggerTime - eventInfo.beamGateTime) << ")"
         ;
     }
     else {
@@ -2190,59 +2262,125 @@ auto icarus::trigger::TriggerSimulationOnGates::findTriggers(
   // activity is evaluated for the trigger: the coincidence with the first tick
   // at beam gate opening operates on data that is delayed by the trigger input
   // and the FPGA output delays (by definition of these two delays).
-  electronics_time const startTime = toElectronicsTime
+  electronics_time const beamGateTime = toElectronicsTime
     (util::quantities::nanosecond{ beamGate.Start() }, detTimings);
-  optical_tick start = detTimings.toOpticalTick
-    (startTime - fTriggerInputDelay - fFPGAoutputDelay);
-  optical_tick const stop = start + detTimings.toOpticalTicks
-    (util::quantities::nanosecond{ beamGate.Width() });
+  electronics_time const startTime
+    = beamGateTime - fTriggerInputDelay - fFPGAoutputDelay;
+  electronics_time const stopTime
+    = startTime + util::quantities::nanosecond{ beamGate.Width() };
+  
+  // the alignment of the FPGA clock is questionable; but one could argue that
+  // it is strongly correlated with the actual (hardware) trigger time;
+  // since we have it (and it's likely 1500 us), we can use it here
+  DiscreteTime<FPGAtick_t> const FPGAclock
+    { detTimings, fTriggerLogicTick, detTimings.TriggerTime() };
+  
+  FPGAtick_t nextFPGAtick = FPGAclock.toTick(startTime);
+  FPGAtick_t const stopFPGAtick = FPGAclock.toTick(stopTime);
+  auto const FPGAtoOpticalTick = [&detTimings,&FPGAclock](FPGAtick_t tick)
+    { return detTimings.toOpticalTick(FPGAclock.toTime(tick)); };
+  auto const opticalToFPGAtick = [&detTimings,&FPGAclock](optical_tick tick)
+    { return FPGAclock.toTick(tick); };
+  
+  optical_tick const stopTick = FPGAtoOpticalTick(stopFPGAtick);
+  
+  if (fTriggerOnTransition) --nextFPGAtick;
   
   mf::LogTrace(fLogCategory)
-    << "Looking for a trigger between ticks " << start << " and " << stop
-    << " (from gate start " << startTime << " [electronics time] including a "
-    << fTriggerInputDelay << " delay on trigger input plus a "
-    << fFPGAoutputDelay << " delay on FPGA input)";
+    << "Looking for a trigger between FPGA ticks "
+    << nextFPGAtick << " and " << stopFPGAtick
+    << " ([ " << FPGAclock.toTime(nextFPGAtick) << " ; "
+    << FPGAclock.toTime(stopFPGAtick)
+    << " [, gate start " << beamGateTime
+    << " [electronics time] and including a " << fTriggerInputDelay
+    << " delay on trigger input plus a " << fFPGAoutputDelay
+    << " delay on FPGA output"
+    << (fTriggerOnTransition? " and 1 trailing tick to evaluate transition": "")
+    << ")";
   
-  // we want to start a tick earlier, to see if a trigger is already there:
-  if (fTriggerOnTransition) start -= optical_time_ticks{ 1 };
-  
-  while (start < stop) {
+  while (nextFPGAtick < stopFPGAtick) {
     
-    WindowTriggerInfo_t triggerInfo = nextTrigger(start, stop);
+    optical_tick startTick = FPGAtoOpticalTick(nextFPGAtick);
+    WindowTriggerInfo_t triggerInfo = nextTrigger(startTick, stopTick);
     if (!triggerInfo) break;
+    
+    // because of clocks misalignment and of the flooring of tick numbers,
+    // the optical tick of the trigger (triggerFPGAtick) may correspond to a
+    // time earlier than the time of the first FPGA tick (nextFPGAtick)
+    FPGAtick_t triggerFPGAtick
+      = std::max(FPGAclock.toTick(triggerInfo.info.atTick()), nextFPGAtick);
     
     // if detecting transitions, `start` will be kept at the closing of the
     // current trigger; otherwise, after a dead time from the previous trigger
-    if (fTriggerOnTransition && (triggerInfo.info.atTick() == start)) {
-      // trigger at the very start means no transition occurred,
+    if (fTriggerOnTransition && (triggerFPGAtick == nextFPGAtick)) {
+      // trigger at the very gate start means no transition occurred,
       // need to look for another one
       // shouldn't happen after the first trigger:
       assert(triggerInfos.empty());
-      mf::LogTrace(fLogCategory)
-        << "Suppressed a trigger at gate start (optical tick "
-        << triggerInfo.info.atTick() << ", " << start
-        << ") from window #" << triggerInfo.extra.windowIndex;
       
-      start = triggerInfo.info.endTick();
-      triggerInfo = nextTrigger(start, stop);
-      if (!triggerInfo) break;
-    }
+      // corner case: if the trigger was only 1 FPGA tick wide *and* it was
+      // marked before the opening of the gate (per clock misalignment above),
+      // the end FPGA tick of the trigger is the same as the start tick;
+      // we do want to skip the latter, so we increase it
+      nextFPGAtick = std::max
+        (opticalToFPGAtick(triggerInfo.info.endTick()), triggerFPGAtick) + 1;
+      // also, make sure we don't end up on the optical tick we just skipped
+      startTick = std::max
+        (FPGAtoOpticalTick(nextFPGAtick), incrementTick(startTick));
+      mf::LogTrace(fLogCategory)
+        << "Suppressed a trigger at gate start (optical tick #"
+        << triggerInfo.info.atTick() << " -- " << triggerInfo.info.endTick()
+        << ", FPGA tick " << triggerFPGAtick
+        << ") from window #" << triggerInfo.extra.windowIndex
+        << "; restarting from tick " << startTick
+        << " (FPGA tick " << nextFPGAtick << ", "
+        << FPGAclock.toTime(nextFPGAtick) << ")";
+      
+      triggerInfo = nextTrigger(startTick, stopTick);
+      if (!triggerInfo) {
+        mf::LogTrace(fLogCategory)
+          << "No triggers found after the suppressed one.";
+        break;
+      }
+      
+      triggerFPGAtick
+        = std::max(FPGAclock.toTick(triggerInfo.info.atTick()), nextFPGAtick);
+      
+    } // if suppressing first trigger
     
     // FIXME what do we do with statistics and plots?
 //     plotInfo.eventTimes.add(eventTimestampInSeconds(event));
     
-    mf::LogTrace(fLogCategory) << "Found a trigger at optical tick "
-      << triggerInfo.info.atTick() << " (" << start
+    FPGAtick_t const endTriggerFPGAtick
+      = FPGAclock.toTick(triggerInfo.info.endTick());
+    
+    mf::LogTrace(fLogCategory)
+      << "Found a trigger at optical tick #" << triggerInfo.info.atTick()
+      << " (FPGA tick " << triggerFPGAtick << ", "
+      << FPGAclock.toTime(triggerFPGAtick)
+      << ", off at tick " << endTriggerFPGAtick
       << ") from window #" << triggerInfo.extra.windowIndex;
+    
+    // trigger may fall in the optical tick range but outside the FPGA tick one
+    // because of clock misalignment
+    if (triggerFPGAtick >= stopFPGAtick) {
+      mf::LogTrace(fLogCategory)
+        << " => discarded: fell outside FPGA tick range: >= " << stopFPGAtick;
+      break;
+    }
     
     // restart after some dead time (if may be infinite, so needs cap);
     // if triggering on transitions, skip at least to the end of this trigger
-    start = fTriggerOnTransition
-      ? std::max
-       (triggerInfo.info.endTick(), cappedSum(start, fTicksSkippedAfterTrigger))
-      : cappedSum(start, fTicksSkippedAfterTrigger)
-      ;
-    
+    nextFPGAtick = cappedSum(nextFPGAtick, fFPGAticksSkippedAfterTrigger);
+    if (fTriggerOnTransition)
+      nextFPGAtick = std::max(nextFPGAtick, endTriggerFPGAtick);
+    if (nextFPGAtick < std::numeric_limits<FPGAtick_t>::max()) {
+      mf::LogTrace(fLogCategory)
+        << " => restarting from FPGA tick " << nextFPGAtick
+        << " (tick #" << FPGAtoOpticalTick(nextFPGAtick) << ", "
+        << FPGAclock.toTime(nextFPGAtick);
+    }
+
     triggerInfos.push_back(std::move(triggerInfo));
     
   } // while
@@ -2616,15 +2754,15 @@ icarus::trigger::TriggerSimulationOnGates::makeHistogramFromBinnedContent(
 
 //------------------------------------------------------------------------------
 auto icarus::trigger::TriggerSimulationOnGates::skipTicksAfterTrigger() const
-  -> optical_time_ticks
+  -> FPGAtick_t
 {
-  detinfo::DetectorTimings const detTimings
-    {art::ServiceHandle<detinfo::DetectorClocksService const>()->DataForJob() };
   // after each trigger, skip
   // at least one trigger resolution unit, and at least the dead time
   return (fDeadTime == std::numeric_limits<nanoseconds>::max())
-    ? std::numeric_limits<optical_time_ticks>::max()
-    : detTimings.toOpticalTicks(std::max(fDeadTime, fTriggerTimeResolution));
+    ? std::numeric_limits<FPGAtick_t>::max()
+    : static_cast<FPGAtick_t>
+      (std::ceil(std::max(fDeadTime, fTriggerLogicTick) / fTriggerLogicTick))
+    ;
 } // icarus::trigger::TriggerSimulationOnGates::skipTicksAfterTrigger()
 
 

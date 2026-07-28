@@ -81,8 +81,7 @@ triggerSimTemplate: {
   # write also a surrogate sbn::ExtraTriggerInfo data product
   ExtraInfo: true
 
-  # this should probably be 12 or 24 ns
-  TriggerTimeResolution: "8 ns"
+  TriggerLogicTick: "25 ns"
 
   # name of the category used for the output
   LogCategory: "TriggerSim"
