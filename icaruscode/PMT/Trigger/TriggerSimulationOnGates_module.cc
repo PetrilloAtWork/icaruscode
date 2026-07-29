@@ -224,6 +224,8 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *     take a decision and freeze the tick count once the input is available.
  * * `TriggerOutputDelay` (time, default: `0 ns`): fixed time it takes to the
  *     hardware to propagate and timestamp the trigger time after FPGA decision.
+ * * `FPGAtickCountOffset` (time, default: one trigger logic tick): additional
+ *     offset on the time reported by `beamToTrigger` variables.
  * * `EmitEmpty` (flag, default: `true`): if set, each beam gate gets at least a
  *     trigger object, and if there is no trigger during a gate its trigger
  *     object will be marked by having no bit set. If unset, when there is no
@@ -424,6 +426,10 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *    and the `beamToTrigger` tick counters.
  *  * The "output" delay (`TriggerOutputDelay`) represents the time from when
  *    the trigger response is formed to when it is timestamped.
+ *  * The tick count offset (`FPGAtickCountOffset`) represents the time from
+ *    when the trigger response is formed to when the tick count is frozen,
+ *    in addition to the minimum count. ICARUS hardware sets the first tick of
+ *    the beam to `1` (equivalent to 25 ns).
  *  * LVDS "freezing" delay (`LVDSstatusDelay`) represents the time it takes to
  *    save the LVDS bits once the trigger has been decided. It is on top of the
  *    input of the trigger and the FPGA output, i.e. the value of this parameter
@@ -723,6 +729,11 @@ class icarus::trigger::TriggerSimulationOnGates
       0_ns // default
       };
     
+    fhicl::OptionalAtom<nanoseconds> FPGAtickCountOffset {
+      Name("FPGAtickCountOffset"),
+      Comment("additional offset on the FPGA tick count")
+      };
+    
     fhicl::Atom<nanoseconds> LVDSstatusDelay {
       Name("LVDSstatusDelay"),
       Comment("delay to freeze LVDS state bits, added to the trigger times"),
@@ -887,6 +898,7 @@ class icarus::trigger::TriggerSimulationOnGates
   nanoseconds const fFPGAoutputDelay; ///< Delay of FPGA trigger output.
   nanoseconds const fTriggerOutputDelay; ///< Delay of trigger evaluation.
   
+  nanoseconds const fFPGAtickCountOffset; ///< Offset on FPGA tick count.
   nanoseconds const fLVDSstatusDelay; ///< Delay to freeze LVDS state bits.
   
   /// Bit mask set for triggers after the first one in a gate.
@@ -1340,6 +1352,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fTriggerInputDelay    (config().TriggerInputDelay())
   , fFPGAoutputDelay      (config().FPGAoutputDelay())
   , fTriggerOutputDelay   (config().TriggerOutputDelay())
+  , fFPGAtickCountOffset  (config().FPGAtickCountOffset().value_or(fTriggerLogicTick))
   , fLVDSstatusDelay      (config().LVDSstatusDelay())
   , fRetriggeringMask     (bitMask<TriggerBits_t>(config().RetriggeringBit()))
   , fCryostatZeroMask     (bitMask<TriggerBits_t>(config().CryostatFirstBit()))
@@ -1474,6 +1487,7 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
       << "\n * trigger logic hardware tick: " << fTriggerLogicTick
       << "\n * delay of trigger logic response by FPGA: " << fFPGAoutputDelay
       << "\n * delay of input LVDS to the trigger logic: " << fTriggerInputDelay
+      << "\n * offset on FPGA tick counts: " << fFPGAtickCountOffset
       << "\n * delay from trigger evaluation to timestamping: "
         << fTriggerOutputDelay
       << "\n * input beam gate: '" << fBeamGateTag.encode()
@@ -2502,7 +2516,8 @@ icarus::trigger::TriggerSimulationOnGates::triggerInfoToTriggerData(
           extraInfo.triggerLocationBits = triggerLocationBits;
           
           // include the input delay only
-          nanoseconds const beamToTrigger = triggerLogicStart - gateTime;
+          nanoseconds const beamToTrigger
+            = triggerLogicStart - gateTime + fFPGAtickCountOffset;
           
           if (triggerLocationBits & mask(sbn::bits::triggerLocation::CryoEast))
             setCryoTrigger(sbn::ExtraTriggerInfo::EastCryostat, beamToTrigger);
