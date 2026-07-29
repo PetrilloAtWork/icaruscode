@@ -110,5 +110,4 @@ services.message.destinations.EmuTriggersLog:
   @local::triggeremulation_data_logging.EmuTriggersLog
 
 services.message.destinations.LogSeeds: @erase
-services.message.destinations.LogDebugFile:
-  @local::triggeremulation_data_logging.LogDebugFile
+
