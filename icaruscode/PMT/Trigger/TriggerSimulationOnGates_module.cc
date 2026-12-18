@@ -254,11 +254,6 @@ namespace icarus::trigger { class TriggerSimulationOnGates; }
  *     there are cryostats in the detector (thus, 2 for ICARUS). The value `0`
  *     represents the least significant bit. Using a value larger than the size
  *     of the trigger bit field (which is the default) will disable this mark.
- * * `TriggerTag` (input tag, optional): if specified, the absolute (UTC)
- *     trigger time will be extracted from the specified (presumably, hardware-)
- *     trigger information. Otherwise, the event time will be assumed to be the
- *     absolute trigger time (the trigger and beam times themselves are learnt
- *     from `DetectorClocks` service provider).
  * * `LogCategory` (string, default `TriggerSimulationOnGates`): name of
  *     category used to stream messages from this module into message facility.
  * 
@@ -771,11 +766,6 @@ class icarus::trigger::TriggerSimulationOnGates
       300 // 5 minutes
       };
     
-    fhicl::OptionalAtom<art::InputTag> TriggerTag {
-      Name("TriggerTag"),
-      Comment("data product to extract the absolute time references from")
-      };
-    
     fhicl::Atom<std::string> LogCategory {
       Name("LogCategory"),
       Comment("name of the category used for the output"),
@@ -914,9 +904,6 @@ class icarus::trigger::TriggerSimulationOnGates
   TriggerBits_t const fCryostatZeroMask; ///< Bit mask for cryostat `0`.
   
   double const fEventTimeBinning; ///< Trigger time plot binning [s]
-  
-  /// Source of absolute event time (empty: from service).
-  art::InputTag const fTriggerTag;
   
   /// Message facility stream category for output.
   std::string const fLogCategory;
@@ -1367,7 +1354,6 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
   , fRetriggeringMask     (bitMask<TriggerBits_t>(config().RetriggeringBit()))
   , fCryostatZeroMask     (bitMask<TriggerBits_t>(config().CryostatFirstBit()))
   , fEventTimeBinning     (config().EventTimeBinning())
-  , fTriggerTag           (config().TriggerTag().value_or(art::InputTag{}))
   , fLogCategory          (config().LogCategory())
   , fSaveLVDSbits         (fExtraInfo && !config().LVDSgatesTag().empty())
   // services
@@ -1554,11 +1540,6 @@ icarus::trigger::TriggerSimulationOnGates::TriggerSimulationOnGates
       if (fLVDSstatusDelay != 0_ns)
         log << " after a delay of " << fLVDSstatusDelay;
     }
-    log << "\n * absolute reference time from: ";
-    if (!fTriggerTag.empty())
-      log << "trigger data product '" << fTriggerTag.encode() << "'";
-    else
-      log << "event timestamp";
     
   } // local block
   
